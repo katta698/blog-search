@@ -16,6 +16,12 @@ build() {
   pip install -r "$(cygpath -w "$src/requirements.txt")" -t "$(cygpath -w "$out")" --quiet \
     --platform manylinux2014_x86_64 --only-binary=:all: --python-version 3.12
   cp "$src/handler.py" "$out/handler.py"
+  # Ship requirements.txt inside the package too. It is inert at runtime, but
+  # the deployed query function already carried one, so leaving it out made the
+  # local zip a strict subset of what was live -- which is precisely the shape
+  # check_lambda_drift.py refuses to apply, and it blocked a deploy over an
+  # empty file. Copying it costs nothing and keeps the two lists comparable.
+  cp "$src/requirements.txt" "$out/requirements.txt"
 
   # Deterministic zip: same code in, same bytes out, so "the hash changed"
   # means "the code changed" rather than "someone rebuilt".

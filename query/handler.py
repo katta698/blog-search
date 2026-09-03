@@ -111,15 +111,106 @@ def search(question_vec, chunks, top_k=TOP_K):
     return [c for _, c in scored[:top_k]]
 
 
-def latest_post_chunks(chunks):
-    # Used only for explicit date-based fallback (posts with post_date set).
-    # Recency questions are now handled by the synthetic metadata doc in the index,
-    # which semantic search finds naturally for any phrasing.
-    dated = [c for c in chunks if c.get("post_date")]
+# ── Recency ───────────────────────────────────────────────────
+# "Todays GCP Arch post" returned three GCP Weekly Intelligence roundups on
+# 2026-09-03, while the post it asked for sat on the page behind the widget.
+#
+# The index was fine: the post was present and answered correctly for a content
+# query about dry-run mode. The question was the problem. It carries almost no
+# semantic content -- no service, no concept, just "GCP", "arch", "post",
+# "today" -- and an embedding has no notion of *when* anything was published.
+# What it does have is three post titles ending in a literal date range, which
+# is the nearest thing in the corpus to a date-flavoured query. So the roundups
+# won, and the model correctly reported that they did not contain today's post.
+#
+# The synthetic "Blog post index -- most recent first" document was supposed to
+# cover this, and its comment claimed semantic search would find it "naturally
+# for any phrasing". It did not, for two reasons worth keeping written down:
+# it still has to *win* a similarity race, and it is site-wide, so even when it
+# wins it cannot answer a question scoped to one series. It is left in place --
+# it is a reasonable fallback -- but it is no longer the only mechanism.
+#
+# This is the same shape of fix as find_post_by_day_week above, and for the same
+# reason: some questions are lookups, not similarity searches, and should be
+# resolved from metadata before an embedding is ever computed.
+
+RECENCY_RE = re.compile(
+    r"\b(todays?|today's|latest|newest|most\s+recent|recent|last|new)\b",
+    re.IGNORECASE,
+)
+
+# A bare recency word is not enough -- "recent changes to S3" is a content
+# question, not a lookup. It must be paired with something that makes it a
+# question *about a post*: an explicit noun, or a series scope.
+POST_NOUN_RE = re.compile(r"\b(post|posts|article|blog|published|publish)\b", re.IGNORECASE)
+
+# Matched against the post title, which is where the series name lives.
+CLOUDS = [
+    (re.compile(r"\b(aws|amazon)\b", re.IGNORECASE), "aws"),
+    (re.compile(r"\b(gcp|google)\b", re.IGNORECASE), "gcp"),
+    (re.compile(r"\b(azure|microsoft)\b", re.IGNORECASE), "azure"),
+]
+# Order matters: first match wins. "weekly" must be tested before "daily",
+# because the daily pattern also matches a bare "intelligence" -- so
+# "latest aws weekly intelligence" resolved to AWS *Daily* Intelligence until
+# these two were swapped.
+KINDS = [
+    (re.compile(r"\b(arch|architecture)\b", re.IGNORECASE), "architecture series"),
+    (re.compile(r"\bweekly\b", re.IGNORECASE), "weekly intelligence"),
+    (re.compile(r"\b(daily|intel|intelligence)\b", re.IGNORECASE), "daily intelligence"),
+    (re.compile(r"\blab\b", re.IGNORECASE), "lab"),
+]
+
+
+def _scope(question):
+    """(cloud, kind) named in the question, either may be None."""
+    cloud = next((name for rx, name in CLOUDS if rx.search(question)), None)
+    kind = next((name for rx, name in KINDS if rx.search(question)), None)
+    # "weekly lab" names one series; the weekly-intelligence match is spurious.
+    if kind == "weekly intelligence" and re.search(r"\blab\b", question, re.I):
+        kind = "lab"
+    return cloud, kind
+
+
+def _title_matches(title, cloud, kind):
+    t = title.lower()
+    if cloud and cloud not in t:
+        # The lab series titles are bare "Week 15 - ..." with no cloud in them.
+        if not (kind == "lab" and cloud == "aws"):
+            return False
+    if kind == "lab":
+        return bool(re.match(r"^\s*week\s*\d+\b", t))
+    if kind and kind not in t:
+        return False
+    return True
+
+
+def find_latest_post(question, chunks):
+    """Newest real post matching the question's scope, or None.
+
+    Deliberately returns None rather than guessing when the question names a
+    series that has no posts -- falling through to semantic search gives a
+    better answer than confidently returning the wrong series' newest post.
+    """
+    if not RECENCY_RE.search(question):
+        return None
+
+    cloud, kind = _scope(question)
+    if not (cloud or kind) and not POST_NOUN_RE.search(question):
+        return None
+
+    # post_rank -1 is the synthetic metadata doc; a null date is the resume.
+    # Neither is a post and neither can be "the latest" one.
+    dated = [
+        c for c in chunks
+        if c.get("post_date") and c.get("post_rank") != -1
+        and _title_matches(c.get("post_title", ""), cloud, kind)
+    ]
     if not dated:
         return None
-    latest_url = max(dated, key=lambda c: datetime.fromisoformat(c["post_date"]))["post_url"]
-    return [c for c in chunks if c["post_url"] == latest_url]
+
+    newest = max(dated, key=lambda c: datetime.fromisoformat(c["post_date"]))
+    return [c for c in chunks if c["post_url"] == newest["post_url"]]
 
 
 # A query like "Day 15" or "Week 6" carries almost no semantic content for
@@ -148,10 +239,12 @@ def find_post_by_day_week(question, chunks):
     return [c for c in chunks if c["post_url"] == matched_url]
 
 
-def ask_claude(question, top_chunks):
+def ask_claude(question, top_chunks, note=""):
     context = "\n\n---\n\n".join(
         f"[{c['post_title']}]\n{c['chunk_text']}" for c in top_chunks
     )
+    if note:
+        question = f"{question}\n\n({note})"
     prompt = (
         "You are a helpful assistant for Jayanth Katta's personal website. "
         "You have access to content from his blog posts and his resume. "
@@ -217,15 +310,29 @@ def handle_search(event):
 
         chunks = load_index()
 
-        top_chunks = None
+        # Metadata lookups first, in order of how specific they are. Both
+        # resolve the post directly and skip embedding the question entirely.
+        top_chunks = find_post_by_day_week(question, chunks)
+
+        note = ""
         if not top_chunks:
-            top_chunks = find_post_by_day_week(question, chunks)
+            top_chunks = find_latest_post(question, chunks)
+            if top_chunks:
+                # The model has no clock and no publication dates, so without
+                # this it answers a recency question by saying it cannot tell
+                # which post is recent -- while holding the right one.
+                note = (
+                    'The most recent post matching this question is "%s", '
+                    "published %s. Answer about that post."
+                    % (top_chunks[0]["post_title"],
+                       top_chunks[0]["post_date"][:10])
+                )
 
         if not top_chunks:
             q_vec = embed(question)
             top_chunks = search(q_vec, chunks)
 
-        answer = ask_claude(question, top_chunks)
+        answer = ask_claude(question, top_chunks, note)
 
         # deduplicate sources
         seen = set()
