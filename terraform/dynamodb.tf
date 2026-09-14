@@ -50,3 +50,41 @@ resource "aws_dynamodb_table" "feedback" {
     prevent_destroy = true
   }
 }
+
+# Answered questions, so the same one is not paid for twice.
+#
+# Every question, including one already asked that morning, cost the full round
+# trip: an embedding call, a similarity pass over the whole index, and a
+# generation call. About 1.2s warm and 3.6s cold, every time, for an answer
+# that was already computed and had not changed.
+#
+# The key is a hash of the normalised question AND the index ETag. The ETag is
+# what makes this safe rather than merely fast: the indexer rewrites
+# chunks.json whenever a post is published, the ETag changes, and every cached
+# answer is orphaned in the same instant. There is no invalidation step to
+# forget and no window where a stale answer is served over a fresh index --
+# the key simply stops matching.
+#
+# A TTL on top of that, because the ETag cannot catch everything. A question
+# like "what did you write most recently" depends on today as well as on the
+# index, and the index does not change just because the date did. A day bounds
+# how wrong that can get while still collapsing the repeats that matter.
+#
+# No point-in-time recovery and no prevent_destroy, unlike the feedback table
+# next door. Losing every row here costs one slow answer per question; losing a
+# vote loses something a reader gave deliberately and cannot be recomputed.
+resource "aws_dynamodb_table" "answer_cache" {
+  name         = "blog-search-answer-cache"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "qkey"
+
+  attribute {
+    name = "qkey"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+}

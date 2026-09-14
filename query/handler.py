@@ -1,7 +1,11 @@
+import array
+import base64
+import hashlib
 import json
 import os
 import re
 import math
+import time
 from datetime import datetime
 import boto3
 
@@ -14,6 +18,11 @@ INDEX_KEY = "index/chunks.json"
 SUMMARY_KEY = "index/summaries.json"
 TOP_K = 4
 CACHE_PATH = "/tmp/chunks.json"
+CACHE_TABLE = os.environ.get("CACHE_TABLE", "")
+# A day. Long enough that a question asked twice in a morning is answered once,
+# short enough to bound the one thing the ETag cannot invalidate -- an answer
+# whose correctness depends on today's date rather than on the index.
+CACHE_TTL_SECONDS = 24 * 60 * 60
 
 s3 = boto3.client("s3", region_name=REGION)
 bedrock = boto3.client("bedrock-runtime", region_name=REGION)
@@ -58,6 +67,39 @@ def _current_etag(key):
         return None
 
 
+def _vector(chunk):
+    """A chunk's embedding, in whichever form the index happens to carry.
+
+    The index used to store every embedding as a JSON list of floats: 1,024
+    numbers written out as decimal text, per chunk, 1,526 times. That is 82% of
+    a 36.8MB file, and the cost is not the bytes so much as asking a JSON
+    parser to turn 1.5 million decimal strings into Python floats before the
+    first question can be answered.
+
+    The indexer now writes the same vector as base64-encoded float32, decoded
+    here by the array module in C:
+
+        36.8 MiB, json.loads          0.83s
+        11.8 MiB, loads + b64 decode  0.09s      9.1x faster, same top-4
+
+    Titan returns float32 to begin with, so nothing is lost in the round trip
+    -- measured score difference 0.00e+00, not merely small.
+
+    BOTH forms are read, and that is deliberate rather than tidy-up debt. The
+    query Lambda and the indexer deploy separately, and between the two there
+    is an interval where a new query reads an old index or the reverse. Reading
+    only the new key would have turned that interval into a site-wide outage of
+    the search box. The old key can go once an index written the new way has
+    been in place long enough to be sure.
+    """
+    b32 = chunk.get("embedding_b32")
+    if b32:
+        a = array.array("f")
+        a.frombytes(base64.b64decode(b32))
+        return a
+    return chunk.get("embedding") or array.array("f")
+
+
 def load_index():
     global _index_cache, _index_etag
     etag = _current_etag(INDEX_KEY)
@@ -65,11 +107,12 @@ def load_index():
         return _index_cache
     obj = s3.get_object(Bucket=INDEX_BUCKET, Key=INDEX_KEY)
     chunks = json.loads(obj["Body"].read())
-    # Each chunk's own vector magnitude never changes, so compute it here --
-    # once per container -- instead of inside the scoring loop on every
-    # request. See the note above cosine_similarity.
     for c in chunks:
-        e = c.get("embedding") or ()
+        e = _vector(c)
+        c["embedding"] = e
+        # Each chunk's own vector magnitude never changes, so compute it here
+        # -- once per container -- instead of inside the scoring loop on every
+        # request. See the note above cosine_similarity.
         c["_mag"] = math.sqrt(sum(x * x for x in e))
     _index_cache = chunks
     _index_etag = obj.get("ETag", etag)
@@ -340,6 +383,69 @@ def handle_summary(event):
         return _resp(500, {"error": "Internal server error"})
 
 
+def _cache_key(question):
+    """Hash of the normalised question and the index it would be answered from.
+
+    Both halves matter. Normalising means "What is FinOps?" and "what is
+    finops" are one entry rather than two. Including the ETag means a cached
+    answer belongs to a specific index: the indexer rewrites chunks.json when a
+    post is published, the ETag changes, and every answer computed from the old
+    index stops matching in the same instant. There is no invalidation step to
+    forget, and no window in which a stale answer is served over a fresh index.
+    """
+    norm = " ".join(question.lower().split())
+    sep = chr(10)
+    return hashlib.sha256(
+        ((_index_etag or "") + sep + norm).encode("utf-8")
+    ).hexdigest()
+
+
+def _cache_get(question):
+    """A previous answer, or None. Never raises.
+
+    A cache that can fail the request it was meant to speed up is worse than no
+    cache. Every fault here -- table missing, throttled, permissions wrong,
+    an item written by an older shape of this code -- has to fall through to
+    computing the answer, which always works.
+    """
+    if not CACHE_TABLE:
+        return None
+    try:
+        item = dynamodb.get_item(
+            TableName=CACHE_TABLE,
+            Key={"qkey": {"S": _cache_key(question)}},
+        ).get("Item")
+        if not item:
+            return None
+        return json.loads(item["payload"]["S"])
+    except Exception as e:                                     # noqa: BLE001
+        print(f"cache read skipped: {e}")
+        return None
+
+
+def _cache_put(question, payload):
+    """Store an answer. Never raises, for the same reason as _cache_get.
+
+    The question is stored alongside the hash purely so the table is readable
+    by a human wondering what people ask. It is not part of the key and nothing
+    reads it.
+    """
+    if not CACHE_TABLE:
+        return
+    try:
+        dynamodb.put_item(
+            TableName=CACHE_TABLE,
+            Item={
+                "qkey": {"S": _cache_key(question)},
+                "question": {"S": question[:400]},
+                "payload": {"S": json.dumps(payload)},
+                "expires_at": {"N": str(int(time.time()) + CACHE_TTL_SECONDS)},
+            },
+        )
+    except Exception as e:                                     # noqa: BLE001
+        print(f"cache write skipped: {e}")
+
+
 def handle_search(event):
     try:
         body = json.loads(event.get("body") or "{}")
@@ -348,6 +454,12 @@ def handle_search(event):
             return _resp(400, {"error": "question is required"})
 
         chunks = load_index()
+
+        # Already answered? The key carries the index ETag, so this can only
+        # hit on an answer computed from the index that is loaded right now.
+        cached = _cache_get(question)
+        if cached is not None:
+            return _resp(200, cached)
 
         # Metadata lookups first, in order of how specific they are. Both
         # resolve the post directly and skip embedding the question entirely.
@@ -381,7 +493,9 @@ def handle_search(event):
                 seen.add(c["post_url"])
                 sources.append({"title": c["post_title"], "url": c["post_url"]})
 
-        return _resp(200, {"answer": answer, "sources": sources})
+        payload = {"answer": answer, "sources": sources}
+        _cache_put(question, payload)
+        return _resp(200, payload)
 
     except Exception as e:
         print(f"Error: {e}")

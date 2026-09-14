@@ -91,6 +91,16 @@ data "aws_iam_policy_document" "query_permissions" {
   }
 
   statement {
+    sid    = "AnswerCache"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+    ]
+    resources = [aws_dynamodb_table.answer_cache.arn]
+  }
+
+  statement {
     sid     = "BedrockEmbeddingsAndClaude"
     effect  = "Allow"
     actions = ["bedrock:InvokeModel"]

@@ -64,6 +64,7 @@ resource "aws_lambda_function" "query" {
       AWS_REGION_NAME = var.aws_region
       FEEDBACK_TABLE  = aws_dynamodb_table.feedback.name
       FEEDBACK_TOPIC  = aws_sns_topic.feedback.arn
+      CACHE_TABLE     = aws_dynamodb_table.answer_cache.name
     }
   }
 }
