@@ -39,7 +39,24 @@ resource "aws_lambda_function" "query" {
   filename         = local.query_zip
   source_code_hash = filebase64sha256(local.query_zip)
   timeout          = 30
-  memory_size      = 256
+
+  # 1769MB is where Lambda gives a function one whole vCPU. This is not about
+  # memory headroom, it is about CPU: every question parses a 36.8MB index on a
+  # cold container and then scores 1,526 vectors of 1,024 dimensions in pure
+  # Python, and at 256MB that runs on roughly a sixth of a vCPU.
+  #
+  # Measured on the live endpoint before the change:
+  #
+  #     cold   11,294 / 11,762 ms   of which init was only ~550ms
+  #     warm    3,346 /  3,658 ms
+  #
+  # The cold number was never a cold start. Init is half a second; the rest was
+  # the handler itself, reading and parsing that index. Raising memory does not
+  # change the bill much either way -- the price is per GB-second, so paying 6.9
+  # times the rate for roughly a sixth of the duration is close to a wash, and
+  # it removes a real risk: max memory used was 206MB of 256MB, which is not
+  # much of a margin in front of a file that grows with every post.
+  memory_size = 1769
 
   environment {
     variables = {

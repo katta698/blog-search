@@ -1,0 +1,21 @@
+# Transitive dependencies are pinned as well as direct ones.
+#
+# They were not, and every rebuild silently floated them: a build on 2026-09-03
+# picked up charset_normalizer 3.5.1, idna 3.19 and soupsieve 2.9.2 against the
+# 3.4.9 / 3.18 / 2.9.1 that were deployed. 3.5.1 also drops the compiled mypyc
+# module that 3.4.9 ships, so the file list differed by a binary that is
+# genuinely importable -- and check_lambda_drift.py correctly refused the apply.
+#
+# Unpinned transitive deps make that a routine false alarm, and a check that
+# cries wolf on every build is a check someone eventually bypasses. Pinning them
+# is also what the "deterministic zip" promise in build_lambdas.sh already
+# assumes: same code in, same bytes out.
+requests==2.31.0
+beautifulsoup4==4.12.3
+
+# Pulled in by the two above. Pinned to the versions currently deployed.
+certifi==2026.7.22
+charset-normalizer==3.4.9
+idna==3.18
+soupsieve==2.9.1
+urllib3==2.7.0
