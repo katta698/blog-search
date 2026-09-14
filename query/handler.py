@@ -292,7 +292,30 @@ def find_latest_post(question, chunks):
         return None
 
     newest = max(dated, key=lambda c: datetime.fromisoformat(c["post_date"]))
-    return [c for c in chunks if c["post_url"] == newest["post_url"]]
+    hits = [c for c in chunks if c["post_url"] == newest["post_url"]]
+    # Real post chunks first, the synthetic metadata doc last.
+    #
+    # The doc that lists recent posts is written with the newest post's own URL,
+    # so it is always in this result -- and the indexer writes it before any
+    # real post, so it was always hits[0]. The caller builds its note from
+    # hits[0], and that doc has no date and is not a post:
+    #
+    #   'The most recent post matching this question is "Blog post index --
+    #    most recent first", published ' + None[:10]
+    #
+    # which raised TypeError, was caught by the blanket handler in
+    # handle_search, and reached the reader as "Error -- check your connection
+    # and try again". A connection error, for a question that got all the way
+    # to the right answer. Reported from a desktop browser on "Latest posts";
+    # seven days of logs show it happening only when asked, because a recency
+    # question is rarer than it sounds.
+    #
+    # Ordering fixes both halves: the note now names the actual post and has a
+    # date to print. The metadata doc stays in the context -- it lists what was
+    # published recently, which is exactly what the model needs here -- it just
+    # no longer speaks for the post.
+    hits.sort(key=lambda c: (c.get("post_rank") == -1, not c.get("post_date")))
+    return hits
 
 
 # A query like "Day 15" or "Week 6" carries almost no semantic content for
@@ -472,11 +495,17 @@ def handle_search(event):
                 # The model has no clock and no publication dates, so without
                 # this it answers a recency question by saying it cannot tell
                 # which post is recent -- while holding the right one.
+                # The first chunk that is actually a dated post. Belt and
+                # braces with the ordering in find_latest_post: one of them
+                # being right is enough, and the failure mode if neither is --
+                # a TypeError surfacing to the reader as a connection error --
+                # is bad enough to be worth both.
+                named = next((c for c in top_chunks if c.get("post_date")),
+                             top_chunks[0])
                 note = (
                     'The most recent post matching this question is "%s", '
                     "published %s. Answer about that post."
-                    % (top_chunks[0]["post_title"],
-                       top_chunks[0]["post_date"][:10])
+                    % (named["post_title"], (named.get("post_date") or "")[:10])
                 )
 
         if not top_chunks:
