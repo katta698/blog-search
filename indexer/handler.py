@@ -5,8 +5,10 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import boto3
+from botocore.config import Config
 import requests
 from bs4 import BeautifulSoup
 
@@ -35,8 +37,21 @@ SUMMARY_MAX_CHARS = 6000  # enough context for a short post-level summary withou
 CHUNK_SIZE = 400   # target words per chunk
 CHUNK_OVERLAP = 50 # words of overlap between chunks
 
+# Every loop over the corpus used to be sequential. At 114 posts that measured
+# 71s; by 519 posts each run hit the 300s ceiling and wrote nothing, so the
+# index went 13 days stale while every run looked like a timeout and nothing
+# else reported it. Concurrency is what keeps the runtime flat as the corpus
+# grows -- the timeout is only headroom.
+FETCH_WORKERS = 12   # GitHub Pages serves these; 12 in flight is polite
+SUMMARY_WORKERS = 4  # Bedrock Haiku, only for new or changed posts
+EMBED_WORKERS = 8    # Titan embeddings, one call per chunk
+
 s3 = boto3.client("s3", region_name=REGION)
-bedrock = boto3.client("bedrock-runtime", region_name=REGION)
+# Page fetches, summaries and embeddings all run concurrently below. boto3
+# pools 10 connections by default, which would serialise the workers.
+bedrock = boto3.client("bedrock-runtime", region_name=REGION, config=Config(
+    max_pool_connections=FETCH_WORKERS + EMBED_WORKERS,
+    retries={"max_attempts": 6, "mode": "adaptive"}))
 
 
 def fetch_page(url, attempts=3):
@@ -131,24 +146,28 @@ def fetch_all_posts():
 
     print(f"cards.json: found {len(entries)} posts")
 
-    posts, failed = [], []
-    for rank, entry in enumerate(entries):
+    def read_post(item):
+        rank, entry = item
         url, title = entry["url"], entry["title"]
         page = fetch_page(url)
         if page is None:
-            failed.append(url)
-            continue
+            return url, None
         psoup = BeautifulSoup(page.text, "html.parser")
         content = psoup.find(id="jk-post") or psoup
-        text = content.get_text(separator=" ")
-        text = re.sub(r"\s+", " ", text).strip()
-        if text:
-            text = f"Title: {title}. {text}" if title else text
-            posts.append({"title": title, "url": url, "text": text,
-                          "date": entry.get("date"), "rank": rank})
-        else:
+        text = re.sub(r"\s+", " ", content.get_text(separator=" ")).strip()
+        if not text:
             print(f"  FAILED {url}: page fetched but no text extracted")
-            failed.append(url)
+            return url, None
+        return url, {"title": title, "url": url,
+                     "text": f"Title: {title}. {text}" if title else text,
+                     "date": entry.get("date"), "rank": rank}
+
+    # Mapped rather than appended: rank carries publication order into the
+    # recency document, so the result order has to be the entry order.
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        results = list(pool.map(read_post, enumerate(entries)))
+    posts = [p for _, p in results if p is not None]
+    failed = [url for url, p in results if p is None]
 
     # Say out loud when the index is incomplete. The whole 90-post gap survived
     # because a partial index and a complete one produced the same success.
@@ -265,25 +284,32 @@ def build_summaries(posts):
     updated = dict(existing)
     generated, reused, failed = 0, 0, 0
 
+    stale = []
     for post in posts:
         slug = slug_from_url(post["url"])
         content_hash = hashlib.sha256(post["text"].encode("utf-8")).hexdigest()[:16]
         cached = existing.get(slug)
         if cached and cached.get("content_hash") == content_hash:
             reused += 1
-            continue
+        else:
+            stale.append((slug, content_hash, post))
 
-        result = generate_summary(post["title"], post["text"])
-        if result is None:
-            failed += 1
-            continue
-        updated[slug] = {
-            **result,
-            "content_hash": content_hash,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "model": SUMMARY_MODEL,
-        }
-        generated += 1
+    def summarise(item):
+        slug, content_hash, post = item
+        return slug, content_hash, generate_summary(post["title"], post["text"])
+
+    with ThreadPoolExecutor(max_workers=SUMMARY_WORKERS) as pool:
+        for slug, content_hash, result in pool.map(summarise, stale):
+            if result is None:
+                failed += 1
+                continue
+            updated[slug] = {
+                **result,
+                "content_hash": content_hash,
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "model": SUMMARY_MODEL,
+            }
+            generated += 1
 
     print(f"Summaries: {generated} generated, {reused} reused (unchanged), {failed} failed")
     return updated
@@ -362,20 +388,24 @@ def lambda_handler(event, context):
         "rank": -1,  # sentinel: this is a metadata doc, not a real post
     }
 
-    records = []
-    for post in [recency_doc] + posts + resume_docs:
-        for chunk in chunk_text(post["text"]):
-            vector = embed(chunk)
-            records.append(
-                {
-                    "post_title": post["title"],
-                    "post_url": post["url"],
-                    "post_date": post["date"],
-                    "post_rank": post.get("rank"),
-                    "chunk_text": chunk,
-                    "embedding_b32": pack_vector(vector),
-                }
-            )
+    pending = [(post, chunk)
+               for post in [recency_doc] + posts + resume_docs
+               for chunk in chunk_text(post["text"])]
+
+    with ThreadPoolExecutor(max_workers=EMBED_WORKERS) as pool:
+        vectors = list(pool.map(lambda pc: embed(pc[1]), pending))
+
+    records = [
+        {
+            "post_title": post["title"],
+            "post_url": post["url"],
+            "post_date": post["date"],
+            "post_rank": post.get("rank"),
+            "chunk_text": chunk,
+            "embedding_b32": pack_vector(vector),
+        }
+        for (post, chunk), vector in zip(pending, vectors)
+    ]
 
     print(f"Writing {len(records)} chunks to s3://{INDEX_BUCKET}/{INDEX_KEY}")
     s3.put_object(

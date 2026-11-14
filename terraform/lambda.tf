@@ -12,8 +12,11 @@ resource "aws_lambda_function" "indexer" {
   handler          = "handler.lambda_handler"
   filename         = local.indexer_zip
   source_code_hash = filebase64sha256(local.indexer_zip)
-  timeout          = 300
-  memory_size      = 512
+  # 300s was the ceiling 59 consecutive runs died on, writing nothing, while
+  # the index sat 13 days stale. Concurrency in the handler is the fix; this is
+  # headroom. Memory buys vCPU, and parsing 500+ pages is CPU-bound.
+  timeout          = 900
+  memory_size      = 1536
 
   environment {
     variables = {

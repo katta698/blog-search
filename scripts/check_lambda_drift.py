@@ -25,8 +25,8 @@ does not". That is the only difference that means data loss.
 
 Exit codes:
     0  safe to apply (identical, or the local source is ahead)
-    1  the deployed function has code the local source lacks -- applying
-       would delete it
+    1  the deployed function has code that is in no commit -- applying
+       would delete the only copy
 """
 import base64
 import difflib
@@ -74,6 +74,27 @@ def normalise(raw):
     check cries wolf until someone stops running it.
     """
     return raw.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def is_committed(src_dir, live_src, depth=50):
+    """True if the deployed handler matches some commit's copy of it.
+
+    Removing lines is what every refactor does, so "the deployed function has
+    lines the local source lacks" cannot by itself mean a rollback. The loss
+    this check exists to prevent is unrecoverable code -- a version deployed
+    straight from a working copy and never committed. If the deployed bytes
+    are in git, a removal is a reviewed source change and nothing is lost.
+    """
+    path = "%s/handler.py" % src_dir
+    log = subprocess.run(
+        ["git", "log", "-n", str(depth), "--format=%H", "--", path],
+        cwd=ROOT, capture_output=True, text=True)
+    for sha in log.stdout.split():
+        blob = subprocess.run(["git", "show", "%s:%s" % (sha, path)],
+                              cwd=ROOT, capture_output=True)
+        if blob.returncode == 0 and normalise(blob.stdout) == live_src:
+            return sha[:8]
+    return None
 
 
 def deployed_package(name):
@@ -167,6 +188,13 @@ def check(name, src_dir, zip_rel):
         if ln.startswith("+") and not ln.startswith("+++")]
 
     if lost:
+        sha = is_committed(src_dir, live_src)
+        if sha:
+            notes.append(
+                "%s: local source removes %d line(s) the deployed function "
+                "has, but the deployed copy is committed at %s -- a source "
+                "change, not a rollback." % (name, len(lost), sha))
+            return
         problems.append(
             "%s: the DEPLOYED function has %d line(s) that %s/handler.py does "
             "not. Applying would delete them.\n"
