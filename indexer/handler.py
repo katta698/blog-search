@@ -323,6 +323,57 @@ def fetch_resume():
     return [{"title": "Jayanth Katta — Resume", "url": "https://jayanthkatta.com/resume", "text": text, "date": None}]
 
 
+def load_existing_vectors():
+    """Chunk text -> packed embedding, from the index already in S3.
+
+    An embedding is a pure function of the chunk text, so a chunk whose text has
+    not changed does not need to be sent to Bedrock again. Without this, every
+    run re-embedded the whole corpus: 243,979 Titan calls over seven days, 124M
+    tokens, $0.35/day, to add nothing on the days nothing was published.
+
+    Keyed on the chunk text itself rather than on a per-post hash, so there is
+    no new field to write and the index already in the bucket is usable as a
+    cache on the first run. A changed CHUNK_SIZE produces different text and
+    correctly misses every entry; two posts sharing a passage share one vector,
+    which is the vector each would have been given separately anyway.
+
+    Any failure here falls through to an empty cache, which costs one expensive
+    run and is always correct. The opposite -- reusing a vector that does not
+    belong to the text -- is not recoverable by a later run.
+    """
+    try:
+        obj = s3.get_object(Bucket=INDEX_BUCKET, Key=INDEX_KEY)
+        records = json.loads(obj["Body"].read())
+    except s3.exceptions.NoSuchKey:
+        return {}, None
+    except Exception as e:                                        # noqa: BLE001
+        print(f"Could not load existing index (embedding everything): {e}")
+        return {}, None
+    known = {r["chunk_text"]: r["embedding_b32"] for r in records
+             if r.get("chunk_text") and r.get("embedding_b32")}
+    return known, obj.get("ETag", "").strip('"')
+
+
+def put_if_changed(key, body, etag):
+    """Write to S3 only when the bytes differ from what is already there.
+
+    The bucket is SSE-S3, so a single-part ETag is the MD5 of the object. A run
+    that found nothing to embed produces byte-identical output, and skipping the
+    write avoids re-serialising 41MB and leaves the ETag stable -- which matters
+    because the query Lambda keys its answer cache on that ETag.
+
+    If the stored ETag is ever not an MD5 (a multipart write, or SSE-KMS) the
+    comparison simply never matches and the object is written as before.
+    """
+    raw = body.encode("utf-8")
+    if etag and hashlib.md5(raw).hexdigest() == etag:
+        print(f"  s3://{INDEX_BUCKET}/{key} unchanged, not rewritten")
+        return False
+    s3.put_object(Bucket=INDEX_BUCKET, Key=key, Body=raw,
+                  ContentType="application/json")
+    return True
+
+
 def pack_vector(vector):
     """An embedding as base64 float32, rather than 1,024 decimal numbers.
 
@@ -348,6 +399,9 @@ def pack_vector(vector):
 
 
 def lambda_handler(event, context):
+    known, index_etag = load_existing_vectors()
+    print(f"Existing index: {len(known)} chunk embeddings available for reuse")
+
     # Said "RSS feed" for months after RSS stopped being the source, then
     # said nothing about which source replaced it. Name the real one.
     print("Fetching posts from cards.json...")
@@ -360,13 +414,13 @@ def lambda_handler(event, context):
 
     print("Building at-a-glance summaries...")
     summaries = build_summaries(posts)  # resume has no post page to attach a summary widget to — posts only
-    s3.put_object(
-        Bucket=INDEX_BUCKET,
-        Key=SUMMARY_KEY,
-        Body=json.dumps(summaries),
-        ContentType="application/json",
-    )
-    print(f"Wrote {len(summaries)} summaries to s3://{INDEX_BUCKET}/{SUMMARY_KEY}")
+    try:
+        summary_etag = s3.head_object(
+            Bucket=INDEX_BUCKET, Key=SUMMARY_KEY)["ETag"].strip('"')
+    except Exception:                                             # noqa: BLE001
+        summary_etag = None
+    put_if_changed(SUMMARY_KEY, json.dumps(summaries), summary_etag)
+    print(f"{len(summaries)} summaries for s3://{INDEX_BUCKET}/{SUMMARY_KEY}")
 
     # Synthetic metadata document describing post order — picked up by semantic
     # search for any recency phrasing ("today's post", "new post", "what did you
@@ -392,9 +446,19 @@ def lambda_handler(event, context):
                for post in [recency_doc] + posts + resume_docs
                for chunk in chunk_text(post["text"])]
 
-    with ThreadPoolExecutor(max_workers=EMBED_WORKERS) as pool:
-        vectors = list(pool.map(lambda pc: embed(pc[1]), pending))
+    # Deduplicated, because the same passage can appear in two posts and an
+    # identical chunk is one Bedrock call, not two.
+    reused = sum(1 for _, c in pending if c in known)
+    todo = list(dict.fromkeys(c for _, c in pending if c not in known))
+    if todo:
+        with ThreadPoolExecutor(max_workers=EMBED_WORKERS) as pool:
+            for chunk, vector in zip(todo, pool.map(embed, todo)):
+                known[chunk] = pack_vector(vector)
+    print(f"Embeddings: {len(todo)} new, {reused} of {len(pending)} chunks "
+          f"reused from the existing index")
 
+    # Metadata is taken from this run even for a reused vector: rank and date
+    # shift as posts are published, and only the chunk text is embedded.
     records = [
         {
             "post_title": post["title"],
@@ -402,16 +466,11 @@ def lambda_handler(event, context):
             "post_date": post["date"],
             "post_rank": post.get("rank"),
             "chunk_text": chunk,
-            "embedding_b32": pack_vector(vector),
+            "embedding_b32": known[chunk],
         }
-        for (post, chunk), vector in zip(pending, vectors)
+        for post, chunk in pending
     ]
 
-    print(f"Writing {len(records)} chunks to s3://{INDEX_BUCKET}/{INDEX_KEY}")
-    s3.put_object(
-        Bucket=INDEX_BUCKET,
-        Key=INDEX_KEY,
-        Body=json.dumps(records),
-        ContentType="application/json",
-    )
+    print(f"{len(records)} chunks for s3://{INDEX_BUCKET}/{INDEX_KEY}")
+    put_if_changed(INDEX_KEY, json.dumps(records), index_etag)
     return {"statusCode": 200, "body": f"Indexed {len(records)} chunks from {len(posts)} posts, {len(summaries)} summaries cached"}
